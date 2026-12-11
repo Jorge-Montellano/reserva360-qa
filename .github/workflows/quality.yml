@@ -1,0 +1,119 @@
+name: Reserva360 CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    name: Suite / ${{ matrix.suite }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [integration, contract, ui, smoke]
+    env:
+      TEST_SUITE: ${{ matrix.suite }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          cache: npm
+
+      - name: Instalar dependencias y validar la aplicación
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          npm ci 2>&1 | tee evidence/npm-ci.txt
+          for source in src/*.js public/*.js; do
+            node --check "$source"
+          done
+
+      - name: Instalar Chromium
+        if: matrix.suite == 'ui'
+        run: npx playwright install --with-deps chromium
+
+      - name: Instalar k6
+        if: matrix.suite == 'smoke'
+        uses: grafana/setup-k6-action@v1
+        with:
+          k6-version: '2.4.0'
+
+      - name: Iniciar Reserva360 y ejecutar la suite
+        env:
+          PLAYWRIGHT_HTML_OUTPUT_DIR: evidence/playwright-report
+          PLAYWRIGHT_HTML_OPEN: never
+        shell: bash
+        run: |
+          set -euo pipefail
+          node src/dev.js > evidence/application.log 2>&1 &
+          app_pid=$!
+          trap 'kill "$app_pid" 2>/dev/null || true; wait "$app_pid" 2>/dev/null || true' EXIT
+
+          for attempt in {1..40}; do
+            if curl -fsS --max-time 2 http://localhost:4001/health >/dev/null 2>&1 &&
+               curl -fsS --max-time 2 http://localhost:4002/health >/dev/null 2>&1 &&
+               curl -fsS --max-time 2 http://localhost:3000/api/inventory/rooms >/dev/null 2>&1 &&
+               curl -fsS --max-time 2 http://localhost:3000/api/bookings/bookings >/dev/null 2>&1; then
+              break
+            fi
+            if [ "$attempt" -eq 40 ] || ! kill -0 "$app_pid" 2>/dev/null; then
+              cat evidence/application.log
+              exit 1
+            fi
+            sleep 1
+          done
+
+          case "$TEST_SUITE" in
+            integration)
+              node --test --test-reporter=tap tests/integration/*.test.cjs 2>&1 | tee evidence/integration.tap
+              ;;
+            contract)
+              node --test --test-reporter=tap tests/contract/*.test.cjs 2>&1 | tee evidence/contract.tap
+              ;;
+            ui)
+              npx playwright test tests/ui/reservations.spec.cjs --workers=1 --reporter=line,html --output=evidence/playwright-results 2>&1 | tee evidence/ui.txt
+              ;;
+            smoke)
+              k6 run --quiet --no-color -e PROFILE=smoke --summary-export evidence/k6-smoke.json tests/performance/reserva360.k6.js 2>&1 | tee evidence/k6-smoke.txt
+              ;;
+            *)
+              printf 'Suite desconocida: %s\n' "$TEST_SUITE" >&2
+              exit 2
+              ;;
+          esac
+
+      - name: Publicar evidencia
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: reserva360-${{ matrix.suite }}
+          path: evidence/
+          if-no-files-found: warn
+
+  quality-gate:
+    name: Quality Gate
+    needs: tests
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Exigir éxito en las cuatro suites
+        env:
+          SUITES_RESULT: ${{ needs.tests.result }}
+        run: |
+          if [ "$SUITES_RESULT" != 'success' ]; then
+            printf 'Quality Gate rechazado. Resultado de las suites: %s\n' "$SUITES_RESULT"
+            exit 1
+          fi
+          printf 'Quality Gate aprobado.\n'
